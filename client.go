@@ -27,7 +27,8 @@ type Config struct {
 	// Discovery finds more resolvers that carry the tunnel.
 	Discovery Discovery
 	// SafeQName is the name length every path starts at; some networks drop longer names (Iran
-	// ~101). Paths probe up to MaxQName. Defaults 101 and 253.
+	// passes 100). Paths probe up to MaxQName, and go below SafeQName where names that long keep
+	// failing while shorter ones are answered. Defaults 101 and 253.
 	SafeQName, MaxQName int
 	// Hold is how long the server may hold an idle poll. Default 500ms.
 	Hold time.Duration
@@ -58,6 +59,17 @@ type Config struct {
 	// TCP says, "off" included. Optional. It runs with the client's lock held, including
 	// when discovery adds a resolver, so it must return quickly and not call the Client.
 	StreamOnly func(resolver string) bool
+	// UDPOnly reports resolvers that never get a TCP path, whatever TCP says ("only" included,
+	// and ahead of StreamOnly): a resolver on this
+	// machine that reaches the others itself (a pool) answers SERVFAIL while it has none, which
+	// under "auto" would add a TCP path to it that helps nothing. Optional; called like StreamOnly.
+	UDPOnly func(resolver string) bool
+	// PathWindow is a resolver's own cap on queries outstanding, in place of MaxPathWindow: one
+	// address that spreads its queries over many resolvers (a pool) carries more than one
+	// resolver. 0 or less: MaxPathWindow. At most MaxInflight. Optional; called with the
+	// resolved address ("ip:port", as net.UDPAddr prints it), not the string in Resolvers, and
+	// with the client's lock held like StreamOnly.
+	PathWindow func(resolver string) int
 	// ListenPacket opens the client's UDP socket, and DialTCP its TCP/53 connections; a VPN
 	// client points them past its own tunnel, a test harness through a proxy. Defaults: net.
 	ListenPacket func(ctx context.Context, network, address string) (net.PacketConn, error)
@@ -163,11 +175,13 @@ type Client struct {
 
 type path struct {
 	addr      *net.UDPAddr
+	maxWin    int      // cap on queries outstanding: MaxPathWindow, or PathWindow's
 	tcp       *tcpLink // nil for UDP
 	sibling   bool     // a TCP path was added for this UDP path
 	candidate bool     // added by discovery; pruned if it never answers
 	created   time.Time
 	qtype     uint16 // record type carrying answers: TXT, or AAAA where TXT is refused
+	txtOK     bool   // a TXT answer has come back: this path does not refuse TXT
 	srtt      time.Duration
 	rttvar    time.Duration
 	hasRTT    bool
@@ -182,10 +196,18 @@ type path struct {
 	suspended time.Time
 	dead      bool
 
-	nameLen    int // current QNAME cap
-	probeFails int
-	probing    bool
-	successes  int
+	nameLen int // current QNAME cap
+	// safeLen is the name length this path falls back to: SafeQName, or shorter once names of
+	// that length were shown not to pass (see nameFailed). nameOK is the longest name answered
+	// on this path; nameFails counts queries in a row lost with a name longer than nameOK, and
+	// nameFailMax is the longest of those names.
+	safeLen     int
+	nameOK      int
+	nameFails   int
+	nameFailMax int
+	probeFails  int
+	probing     bool
+	successes   int
 
 	// Answer size (class: 512+48*class bytes). sizeOK is the largest class shown to arrive and
 	// sizeCeil the smallest shown not to (or one past maxClass). While probing, test is the class
@@ -231,6 +253,7 @@ type pendingQuery struct {
 	errRcode int  // an error answer arrived (-1: none); it may be forged, so we keep waiting
 	errTC    bool // that answer was truncated
 	class    int  // the answer-size class this query asked for
+	nameLen  int  // the length of the query's name, in presentation characters
 }
 
 type clientSession struct {
@@ -354,6 +377,13 @@ func (c *Client) addPathLocked(r string) error {
 			return nil
 		}
 	}
+	if c.cfg.UDPOnly != nil && c.cfg.UDPOnly(r) {
+		// never a TCP path, also not under "auto" or "only"
+		p := c.newPath(ua, false)
+		p.sibling = true
+		c.paths = append(c.paths, p)
+		return nil
+	}
 	if c.cfg.TCP == "only" || (c.cfg.StreamOnly != nil && c.cfg.StreamOnly(r)) {
 		c.paths = append(c.paths, c.newPath(ua, true))
 		return nil
@@ -367,8 +397,14 @@ func (c *Client) addPathLocked(r string) error {
 }
 
 func (c *Client) newPath(ua *net.UDPAddr, tcp bool) *path {
-	p := &path{addr: ua, cwnd: 4, ssthresh: float64(c.cfg.MaxPathWindow), created: time.Now(),
-		nameLen: c.cfg.SafeQName, sizeCeil: c.cfg.maxLimitClass() + 1, maxClass: c.cfg.maxLimitClass(), qtype: typeTXT}
+	maxWin := c.cfg.MaxPathWindow
+	if c.cfg.PathWindow != nil {
+		if w := c.cfg.PathWindow(ua.String()); w > 0 {
+			maxWin = min(w, c.cfg.MaxInflight)
+		}
+	}
+	p := &path{addr: ua, maxWin: maxWin, cwnd: 4, ssthresh: float64(maxWin), created: time.Now(),
+		nameLen: c.cfg.SafeQName, safeLen: c.cfg.SafeQName, sizeCeil: c.cfg.maxLimitClass() + 1, maxClass: c.cfg.maxLimitClass(), qtype: typeTXT}
 	if tcp {
 		p.tcp = c.startTCP(ua.String())
 	}
@@ -863,11 +899,17 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 		p.probeFails++
 	}
 	// A promoted name length that then fails repeatedly goes back to the safe length for good.
-	if p.nameLen > c.cfg.SafeQName && p.consec >= 2 {
-		p.nameLen, p.probeFails = c.cfg.SafeQName, 2
+	if p.nameLen > p.safeLen && p.consec >= 2 {
+		p.nameLen, p.probeFails = p.safeLen, 2
 	}
-	if refused && p.qtype == typeTXT {
-		// Some resolvers refuse TXT (seen in Iran): carry answers in AAAA records instead.
+	if !q.probe && !q.hello {
+		p.nameFailed(q.nameLen, c.z.fullName(p.nameLen))
+	}
+	if refused && p.qtype == typeTXT && !p.txtOK {
+		// Some resolvers refuse TXT (seen in Iran): carry answers in AAAA records instead. A path
+		// that has carried TXT answers does not refuse TXT: a REFUSED there is a rate limit (or,
+		// behind a pool of resolvers, one resolver's answer), and moving every later query to
+		// AAAA for good would only shrink what each answer carries (hiddify-app#2798).
 		p.qtype = typeAAAA
 		p.outN, p.consec, p.suspended = 0, 0, time.Time{}
 	} else {
@@ -890,6 +932,51 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 	cs.declareLost(q.pn)
 	cs.lostQ = append(cs.lostQ, q.pn)
 	cs.mu.Unlock()
+}
+
+// nameCutAfter is how many queries in a row must be lost with names longer than any this path
+// has carried before the path's safe length is lowered.
+const nameCutAfter = 4
+
+// nameAnswered records that a query with an n-character name came back. Only a name longer than
+// any before clears the failures counted against longer names: the short polls answered in
+// between say nothing about them. A safe length lowered below n (up to safe, the configured
+// SafeQName) goes back up: queries that only timed out, and were answered late, cut it wrongly.
+func (p *path) nameAnswered(n, safe int) {
+	if n > p.nameOK {
+		p.nameOK, p.nameFails, p.nameFailMax = n, 0, 0
+	}
+	if n > p.safeLen && p.safeLen < safe {
+		p.safeLen = min(n, safe)
+		p.nameLen = max(p.nameLen, p.safeLen)
+	}
+}
+
+// nameFailed records a lost data query with an n-character name. Some networks drop names a
+// little shorter than SafeQName (Iran passes 100, and SafeQName 101 makes every full data
+// packet 101 characters for most zone lengths): hellos, polls and short packets still get
+// through, so the session stays up while every full packet, and with it every upload, is lost
+// for good (hiddify-app#2798). When only names longer than any this path has carried keep
+// failing, while shorter ones did come back, the path's safe length drops below the longest of
+// the failing ones: a shorter packet lost among them by chance must not set the length. It
+// never drops below a length shown to pass, nor below the length just under full, the name of a
+// query that fills the path's current cap: a run of shorter names says no more than a run of
+// full ones would (in a burst of losses the polls grow past any answered before, with acks and
+// LOST frames), and nothing sent later is long enough to raise the length again. So nameCutAfter
+// losses in a row cost at most a character; a longer run (an outage) costs one for each
+// nameCutAfter of them, down to the longest name the path has carried.
+func (p *path) nameFailed(n, full int) {
+	if p.nameOK == 0 || n <= p.nameOK {
+		p.nameFails, p.nameFailMax = 0, 0
+		return
+	}
+	p.nameFailMax = max(p.nameFailMax, n)
+	if p.nameFails++; p.nameFails < nameCutAfter {
+		return
+	}
+	p.safeLen = max(min(p.safeLen, max(p.nameFailMax, full)-1), p.nameOK)
+	p.nameLen = min(p.nameLen, p.safeLen)
+	p.nameFails, p.nameFailMax = 0, 0
 }
 
 // wantQueries is how many queries the session wants outstanding with nothing else to send.
@@ -1094,6 +1181,7 @@ func (c *Client) sendLocked(p *path, q *pendingQuery, payload []byte, now time.T
 		return
 	}
 	q.question = msg[hdrLen : end+4]
+	q.nameLen = end - hdrLen - 2 // without the first length byte and the root label
 	q.sent, q.deadline = now, now.Add(timeout)
 	q.seq = p.nextSeq
 
@@ -1154,6 +1242,9 @@ func (c *Client) onAnswer(msg []byte) {
 			cs := q.sess
 			if !q.hello && cs != nil && cs.established && len(a.txt) == sigLen &&
 				ed25519.Verify(c.cfg.ServerKey, unknownSessionMsg(q.question), a.txt) {
+				// The server signed this question, so a name this long got through: the query
+				// fails below, but not for its name's length.
+				p.nameAnswered(q.nameLen, c.cfg.SafeQName)
 				cs.close(errors.New("soar: server lost the session"))
 				if !late {
 					delete(c.pending, a.txn)
@@ -1203,6 +1294,11 @@ func (c *Client) onAnswer(msg []byte) {
 			break
 		}
 	}
+	// Late or not, the answer shows that a name this long gets through this path.
+	p.nameAnswered(q.nameLen, c.cfg.SafeQName)
+	if p.qtype == typeTXT {
+		p.txtOK = true // a path only ever moves from TXT to AAAA, so this answer was TXT
+	}
 	p.maxAnswered = max(p.maxAnswered, q.seq+1)
 	if q.poll {
 		p.maxPollAnswered = max(p.maxPollAnswered, q.seq+1)
@@ -1225,7 +1321,7 @@ func (c *Client) onAnswer(msg []byte) {
 		p.probing = false
 		p.nameLen = c.cfg.MaxQName
 	}
-	p.onSuccess(now, now.Sub(q.sent)-held, c.cfg.MaxPathWindow)
+	p.onSuccess(now, now.Sub(q.sent)-held, p.maxWin)
 	p.sizeOutcome(q.class, false, now)
 }
 
@@ -1237,9 +1333,13 @@ func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
 		return // forged
 	}
 	delete(c.pending, q.txn)
+	p.nameAnswered(q.nameLen, c.cfg.SafeQName)
+	if p.qtype == typeTXT {
+		p.txtOK = true
+	}
 	if !q.expired {
 		p.inflight--
-		p.onSuccess(now, now.Sub(q.sent), c.cfg.MaxPathWindow)
+		p.onSuccess(now, now.Sub(q.sent), p.maxWin)
 	}
 	if cs.established {
 		return

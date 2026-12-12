@@ -142,6 +142,14 @@ func (z zone) maxPayload(nameLen int) int {
 	return c * 5 / 8
 }
 
+// fullName returns the length, in presentation characters, of a name under z that carries as
+// much as a cap of nameLen allows: nameLen itself, or a little less where base32 and the label
+// dots do not divide evenly.
+func (z zone) fullName(nameLen int) int {
+	e := b32EncLen(z.maxPayload(nameLen))
+	return e + (e-1)/maxLabel + 1 + len(z.text)
+}
+
 // appendQuery appends a qtype (TXT or AAAA) query for payload under z.
 func appendQuery(b []byte, txn uint16, payload []byte, z zone, qtype uint16, ednsSize uint16) []byte {
 	b = binary.BigEndian.AppendUint16(b, txn)

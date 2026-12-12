@@ -538,7 +538,8 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
   window grows like TCP's and shrinks on *runs* of losses, so rate limits slow a path but random
   loss doesn't.
 - **Name length** starts at 101 characters on every path, since some networks drop longer names.
-  After 3 successes it probes 253 with a fully padded packet.
+  After 3 successes it probes 253 with a fully padded packet. Where 4 queries in a row are lost
+  with names longer than any the path has carried, it goes below 101, a character at a time.
 - **Answer size** starts at class 0 (512 bytes) and is trialled upward against a 512-byte baseline.
   A size is kept only if its loss isn't significantly worse than the baseline's.
 - **The tail of a transfer is sent twice,** on different paths when there are any, so the last
