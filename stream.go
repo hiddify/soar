@@ -3,6 +3,7 @@ package soar
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -12,6 +13,10 @@ import (
 
 var (
 	ErrStreamReset = errors.New("soar: stream reset by peer")
+	// ErrUnreachable is the reset a server sends when it can't reach the stream's destination:
+	// its dial failed or was refused (by default only ports 80 and 443 and public addresses are
+	// allowed), or the destination was malformed. errors.Is(err, ErrStreamReset) holds for it.
+	ErrUnreachable = fmt.Errorf("%w: the server could not reach the destination", ErrStreamReset)
 	ErrClosed      = errors.New("soar: closed")
 )
 
@@ -396,6 +401,29 @@ func (c *Conn) Close() error {
 		}
 	}
 	s.maybeRemove(st)
+	st.kill()
+	s.mu.Unlock()
+	s.wake()
+	return nil
+}
+
+// Abort closes both directions at once: what was written and has not reached the peer is
+// dropped, the peer is told to stop, and the stream's slot is free again. For a caller that
+// closes a connection nobody waits on any more (a proxy whose client went away): Close would
+// still send the whole request first, through a tunnel that carries a few dozen bytes a query.
+func (c *Conn) Abort() error {
+	st, s := c.st, c.st.s
+	s.mu.Lock()
+	if _, open := s.streams[st.id]; open && !st.reset {
+		// Not needed once both sides finished; a stream the server never saw ignores it.
+		if !(st.doneSending() && st.doneReceiving()) {
+			s.queueCtrl(ctrl{typ: frReset, id: st.id})
+		}
+		if !s.closed {
+			st.abort(net.ErrClosed)
+			s.maybeRemove(st)
+		}
+	}
 	st.kill()
 	s.mu.Unlock()
 	s.wake()
