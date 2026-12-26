@@ -151,6 +151,9 @@ type srvSession struct {
 	held      []*heldQuery // guarded by session.mu
 	lastSeen  time.Time    // guarded by session.mu
 	abandoned rangeSet     // upstream pns the client gave up on; guarded by session.mu
+	// the latest answers, a ring, for copies of their queries (h_replay.go); guarded by session.mu
+	replies   []sentReply
+	nextReply int
 }
 
 type heldQuery struct {
@@ -160,6 +163,7 @@ type heldQuery struct {
 	limit    int
 	at       time.Time
 	answered bool
+	copies   []queryCopy // other arrivals of it, answered along with it
 	timer    *time.Timer // its hold expiry; stopped when answered early
 }
 
@@ -473,13 +477,20 @@ func (ss *srvSession) onQuery(q *query, addr net.Addr, p []byte) {
 		ss.lastSeen = now
 		ss.used.Store(true)
 	}
+	if !fresh && !ss.closed {
+		if out, done := ss.copyLocked(q, addr, pn, now); done {
+			ss.mu.Unlock()
+			ss.srv.send(out)
+			return
+		}
+	}
 	hq := &heldQuery{q: q, addr: addr, upPN: pn, limit: min(512+48*limitClass, q.edns), at: now}
 	hold := min(time.Duration(holdClass)*100*time.Millisecond, ss.srv.cfg.MaxHold)
 	var out []sendItem
 	if ss.abandoned.contains(pn) {
 		out = append(out, ss.emptyAnswerLocked(hq, now))
 	} else if ss.closed || hold == 0 || ss.rxData {
-		out = append(out, ss.answerLocked(hq, now))
+		out = append(out, ss.answerLocked(hq, now)...)
 	} else {
 		// A poll joins the queue even when there's data to send: the drain below answers the
 		// queue oldest first, at once. Releasing polls in arrival order is what lets the client
@@ -489,7 +500,7 @@ func (ss *srvSession) onQuery(q *query, addr net.Addr, p []byte) {
 		hq.timer = time.AfterFunc(hold, func() { ss.expire(hq) })
 		// Bound held queries per session; answer the oldest.
 		for len(ss.held) > 128 {
-			out = append(out, ss.answerLocked(ss.held[0], now))
+			out = append(out, ss.answerLocked(ss.held[0], now)...)
 		}
 	}
 	out = append(out, ss.drainLocked(now)...)
@@ -569,12 +580,12 @@ func (b *byteBucket) take(now time.Time, n int) bool {
 }
 
 // answerLocked builds the answer to hq and removes it from the held list. Caller holds ss.mu.
-func (ss *srvSession) answerLocked(hq *heldQuery, now time.Time) sendItem {
+func (ss *srvSession) answerLocked(hq *heldQuery, now time.Time) []sendItem {
 	it, _ := ss.answerPktLocked(hq, now)
 	return it
 }
 
-func (ss *srvSession) answerPktLocked(hq *heldQuery, now time.Time) (sendItem, *sentPkt) {
+func (ss *srvSession) answerPktLocked(hq *heldQuery, now time.Time) ([]sendItem, *sentPkt) {
 	hq.finish()
 	for i, h := range ss.held {
 		if h == hq {
@@ -592,7 +603,8 @@ func (ss *srvSession) answerPktLocked(hq *heldQuery, now time.Time) (sendItem, *
 	}
 	dbg("srv answer pn=%d up=%d plain=%x", pn, hq.upPN, plain)
 	payload := ss.seal.sealDown(pn, hq.upPN, plain)
-	return sendItem{msg: appendAnswer(make([]byte, 0, hq.limit), hq.q, rcodeOK, payload), addr: hq.addr, qsize: hq.q.size}, pkt
+	out := []sendItem{{msg: appendAnswer(make([]byte, 0, hq.limit), hq.q, rcodeOK, payload), addr: hq.addr, qsize: hq.q.size}}
+	return append(out, ss.keepReplyLocked(hq, payload, now)...), pkt
 }
 
 // emptyAnswerLocked answers hq with a packet carrying no frames.
@@ -609,11 +621,11 @@ func (ss *srvSession) drainLocked(now time.Time) []sendItem {
 	var out []sendItem
 	for len(ss.held) > 0 && ss.hasData() {
 		it, pkt := ss.answerPktLocked(ss.held[0], now)
-		out = append(out, it)
+		out = append(out, it...)
 		// The queue just drained: send the tail again in another held poll.
 		if pkt != nil && len(pkt.streams) > 0 && !ss.hasData() && len(ss.held) > 0 && ss.requeue(pkt) {
 			it, _ := ss.answerPktLocked(ss.held[0], now)
-			out = append(out, it)
+			out = append(out, it...)
 		}
 	}
 	return out
@@ -632,9 +644,9 @@ func (ss *srvSession) expire(hq *heldQuery) {
 		ss.mu.Unlock()
 		return
 	}
-	it := ss.answerLocked(hq, time.Now())
+	out := ss.answerLocked(hq, time.Now())
 	ss.mu.Unlock()
-	ss.srv.send([]sendItem{it})
+	ss.srv.send(out)
 }
 
 // serveStream reads the destination from the stream's first bytes, dials it, and relays.
