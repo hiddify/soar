@@ -959,6 +959,7 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 		if refused {
 			p.consec += 2
 		}
+		p.tryOtherRecord()
 		p.onLoss(now)
 		p.sizeOutcome(q.class, true, now)
 		// Never suspend every path: with nothing in flight nothing can recover, and the
