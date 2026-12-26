@@ -209,6 +209,9 @@ type path struct {
 	nameFails   int
 	nameFailMax int
 	probeFails  int
+	longFails   int       // names longer than safeLen lost since one was answered
+	longBlocked time.Time // no probe of the longest name until then
+	longBackoff time.Duration
 	probing     bool
 	successes   int
 
@@ -941,10 +944,7 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 		p.probing = false
 		p.probeFails++
 	}
-	// A promoted name length that then fails repeatedly goes back to the safe length for good.
-	if p.nameLen > p.safeLen && p.consec >= 2 {
-		p.nameLen, p.probeFails = p.safeLen, 2
-	}
+	p.longNameFailed(q.nameLen, now)
 	if !q.probe && !q.hello {
 		p.nameFailed(q.nameLen, c.z.fullName(p.nameLen))
 	}
@@ -986,6 +986,9 @@ const nameCutAfter = 4
 // between say nothing about them. A safe length lowered below n (up to safe, the configured
 // SafeQName) goes back up: queries that only timed out, and were answered late, cut it wrongly.
 func (p *path) nameAnswered(n, safe int) {
+	if n > p.safeLen {
+		p.longFails, p.longBackoff = 0, 0
+	}
 	if n > p.nameOK {
 		p.nameOK, p.nameFails, p.nameFailMax = n, 0, 0
 	}
@@ -1165,7 +1168,7 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 	}
 	nameLen := p.nameLen
 	probe := false
-	if !p.probing && p.successes >= 3 && p.nameLen < c.cfg.MaxQName && p.probeFails < 2 {
+	if !p.probing && p.successes >= 3 && p.nameLen < c.cfg.MaxQName && p.mayProbeName(now) {
 		nameLen, probe, p.probing = c.cfg.MaxQName, true, true
 	}
 	budget := c.z.maxPayload(nameLen) - 4 - tagLen - 1
@@ -1365,6 +1368,9 @@ func (c *Client) onAnswer(msg []byte) {
 		// before its answer. A path answering on time is left alone, since a late answer there
 		// may be a resolver's own retry, whose round trip the client can't measure.
 		p.onLate(q.sent, now.Sub(q.sent)-held)
+		if q.probe { // late, but names this long pass
+			p.nameLen, p.probeFails = max(p.nameLen, c.cfg.MaxQName), 0
+		}
 		return
 	}
 	p.inflight--
