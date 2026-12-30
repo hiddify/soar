@@ -552,8 +552,14 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
   out and nothing on it answers in time, so a path whose resolvers take up to about 4 s per
   query isn't written off as lost.
 - **Name length** starts at 101 characters on every path, since some networks drop longer names.
-  After 3 successes it probes 253 with a fully padded packet. Where 4 queries in a row are lost
+  After 3 successes it probes 253 with a packet of padding. Where two probes of a length are lost, it
+  looks half way between that and the longest name that passes, to within 8 characters, once a full
+  query of the current length was answered. Where 4 queries in a row are lost
   with names longer than any the path has carried, it goes below 101, a character at a time.
+- **Acknowledgements leave room for data.** While stream data waits, each downstream packet is
+  acknowledged by two queries, and by another one when one of them is lost; a query without stream
+  data acknowledges everything that waits. With 101-character names an upstream packet has some 27 to 40
+  bytes for frames, and a dozen ranges repeated in every query would take them all.
 - **Answer size** starts at class 0 (512 bytes) and is trialled upward against a 512-byte baseline.
   A size is kept only if its loss isn't significantly worse than the baseline's.
 - **The tail of a transfer is sent twice,** on different paths when there are any, so the last

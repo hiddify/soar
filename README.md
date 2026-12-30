@@ -47,7 +47,7 @@ what censors and resolvers actually do (see [Benchmarks](#benchmarks)).
   runs out, answering the oldest first, so downstream data leaves the moment it's ready.
 - **Small upstream overhead.** Some networks drop names longer than ~101 characters, which leaves
   about 50 bytes per query. Soar's upstream header is 4 bytes and its tag 8, and every path starts
-  at that safe length, probing up to the full 253.
+  at that safe length, probing the full 253 and, where that is lost, the longest name that passes.
 - **Built for censors.**
   - TCP/53 paths (RFC 7766 pipelining) for networks that intercept UDP/53.
   - Forged UDP answers are ignored: they can't authenticate, so the client keeps waiting for the

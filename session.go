@@ -69,6 +69,7 @@ type session struct {
 	largestRecv uint64
 	haveRecv    bool
 	toAck       rangeSet // client: downstream pns the server hasn't been told about
+	acksOut     ackCount // client: those of them that queries on their way tell it; see ackRanges
 	lostQ       []uint64 // client: upstream pns to report lost
 	replyOf     map[uint64]uint64
 	rxData      bool // the last received packet carried stream or control frames
@@ -79,6 +80,7 @@ type session struct {
 	nextStreamID uint64
 	rr           []uint64 // stream ids in round-robin order
 	bulkTurn     int      // data packets built since a large send last went first; see sendOrder
+	shortTurn    int      // data packets built since one went to the shortest send; see sendOrder
 	ctrlQ        []ctrl
 
 	closed   bool
@@ -307,8 +309,8 @@ func (s *session) receive(pn uint64, frames []byte, now time.Time) (bool, error)
 	// poll would need a query, whose empty answer would need an ack, and polling would never stop.
 	if s.client && eliciting {
 		s.toAck.add(pn, pn+1)
-		if len(s.toAck) > maxAckRanges {
-			s.toAck = s.toAck[len(s.toAck)-maxAckRanges:]
+		if len(s.toAck) > maxToAck {
+			s.toAck = s.toAck[len(s.toAck)-maxToAck:]
 		}
 	}
 	return true, err
@@ -459,6 +461,7 @@ func (s *session) acked(p *sentPkt) {
 	for _, a := range p.ack {
 		s.toAck.remove(a.lo, a.hi)
 	}
+	s.acksOut.delivered(p.ack)
 }
 
 // dataInFlight reports whether a sent packet still carries stream or control frames. Ack- and
@@ -499,12 +502,7 @@ func (s *session) declareLost(pn uint64) {
 		}
 		s.queueCtrl(c)
 	}
-	// Ack ranges this packet carried still need conveying, if they're recent.
-	for _, a := range p.ack {
-		if s.recvd.contains(a.lo) {
-			s.toAck.add(a.lo, a.hi)
-		}
-	}
+	s.acksOut.lost(p.ack) // what it acknowledged is still in toAck, unless another packet delivered it
 	s.lostQ = append(s.lostQ, p.lost...)
 }
 
@@ -584,6 +582,10 @@ func (st *stream) abandoned() bool {
 //     tunnel carried data (hiddify-app#2634). Newest first, because with more waiting than the
 //     tunnel carries, the oldest is the one whose app is about to give up: served in the order
 //     they came, each would finish just too late.
+//   - What a begun send has left is the rest of the first of the app's writes that waits (see left): the
+//     lookups of all apps wait in one stream, the connection to the DNS server, each of them short.
+//   - Every shortShare-th data packet starts with the small send that has the least waiting, begun or
+//     not (see shortestFirst).
 //   - Large sends share what is left round-robin, as before, and get every bulkShare-th data
 //     packet while small sends keep coming.
 //   - Abandoned streams (see abandoned) go last, when nothing else waits.
@@ -600,7 +602,7 @@ func (s *session) sendOrder(take bool) []*stream {
 		switch {
 		case st.abandoned():
 			last = append(last, st)
-		case st.sendable() <= smallSend:
+		case st.short():
 			small = append(small, st)
 		default:
 			bulk = append(bulk, st)
@@ -616,11 +618,14 @@ func (s *session) sendOrder(take bool) []*stream {
 		case !ab:
 			return int(b.id) - int(a.id)
 		}
-		if d := a.sendable() - b.sendable(); d != 0 {
+		if d := a.left() - b.left(); d != 0 {
 			return d
 		}
 		return int(a.id) - int(b.id)
 	})
+	if take {
+		s.shortestFirst(small)
+	}
 	slices.SortFunc(last, func(a, b *stream) int { return int(a.id) - int(b.id) })
 	if len(bulk) > 0 && take {
 		if s.bulkTurn++; len(small) > 0 && s.bulkTurn >= bulkShare {
@@ -705,13 +710,10 @@ func (s *session) build(b []byte, budget int, now time.Time, replyTo uint64) (pn
 		}
 	}
 	if s.client && len(s.toAck) > 0 {
-		rs := s.toAck
-		for len(rs) > 0 && ackLen(rs) > room() {
-			rs = rs[1:]
-		}
-		if len(rs) > 0 {
+		if rs := s.ackRanges(room()); len(rs) > 0 {
 			b = appendAck(b, rs)
-			p.ack = slices.Clone(rs)
+			p.ack = rs
+			s.acksOut.sent(rs)
 		}
 	}
 	// Stream data, in sendOrder: the stream closest to done first.
@@ -736,7 +738,7 @@ func (s *session) build(b []byte, budget int, now time.Time, replyTo uint64) (pn
 			}
 			r := st.spending[0]
 			hi := min(r.hi, st.smax)
-			hdr := streamHeaderLen(id, r.lo, int(hi-r.lo))
+			hdr := streamHeaderLen(id, r.lo, min(int(hi-r.lo), room())) // no longer than this chunk may be
 			if hdr >= room() {
 				break
 			}

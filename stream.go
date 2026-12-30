@@ -37,6 +37,9 @@ type stream struct {
 	saborted  bool // the peer reset our sending; acks and losses for old ranges are moot
 	scap      int  // bytes the app may buffer
 
+	// ends is where the app's writes that are not acked yet end; see left.
+	ends []uint64
+
 	// Receive side. rbuf holds contiguous bytes from rread; rooo out-of-order segments by offset.
 	rbuf    []byte
 	rread   uint64
@@ -357,7 +360,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 			start := st.send()
 			st.sbuf = append(st.sbuf, p[written:written+n]...)
 			st.spending.add(start, start+uint64(n))
-			written += n
+			if written += n; written == len(p) {
+				st.wrote()
+			}
 			if written == len(p) && len(st.sbuf) < st.scap {
 				signal(st.writeCh) // room left: pass the wakeup on to another writer
 			}

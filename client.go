@@ -27,8 +27,9 @@ type Config struct {
 	// Discovery finds more resolvers that carry the tunnel.
 	Discovery Discovery
 	// SafeQName is the name length every path starts at; some networks drop longer names (Iran
-	// passes 100). Paths probe up to MaxQName, and go below SafeQName where names that long keep
-	// failing while shorter ones are answered. Defaults 101 and 253.
+	// passes 100). Paths probe MaxQName and, where that is lost, look for the longest name that passes,
+	// and go below SafeQName where names that long keep failing while shorter ones are answered.
+	// Defaults 101 and 253.
 	SafeQName, MaxQName int
 	// Hold is how long the server may hold an idle poll. Default 500ms.
 	Hold time.Duration
@@ -209,6 +210,7 @@ type path struct {
 	nameFails   int
 	nameFailMax int
 	probeFails  int
+	nameCeil    int       // the shortest name whose probes were lost, 0: none; see nextProbe
 	longFails   int       // names longer than safeLen lost since one was answered
 	longBlocked time.Time // no probe of the longest name until then
 	longBackoff time.Duration
@@ -250,6 +252,7 @@ type pendingQuery struct {
 	pn       uint64
 	hello    bool
 	probe    bool
+	probeLen int // the name length a probe tests
 	expired  bool
 	seq      uint64 // per-path send order
 	scout    bool   // carries no data: a hello or a probe of an unverified path
@@ -942,9 +945,10 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 	p.inflight--
 	if q.probe {
 		p.probing = false
-		p.probeFails++
+		p.probeFailed(q.probeLen)
+	} else {
+		p.longNameFailed(q.nameLen, now)
 	}
-	p.longNameFailed(q.nameLen, now)
 	if !q.probe && !q.hello {
 		p.nameFailed(q.nameLen, c.z.fullName(p.nameLen))
 	}
@@ -961,7 +965,9 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 		}
 		p.tryOtherRecord()
 		p.onLoss(now)
-		p.sizeOutcome(q.class, true, now)
+		if !q.probe {
+			p.sizeOutcome(q.class, true, now)
+		}
 		// Never suspend every path: with nothing in flight nothing can recover, and the
 		// session would be presumed lost. The last usable one keeps probing at a window of 1.
 		if p.suspended.After(now) && !c.anyUsableLocked(now) {
@@ -1169,22 +1175,28 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 	}
 	nameLen := p.nameLen
 	probe := false
-	if !p.probing && p.successes >= 3 && p.nameLen < c.cfg.MaxQName && p.mayProbeName(now) {
-		nameLen, probe, p.probing = c.cfg.MaxQName, true, true
+	if !p.probing && p.successes >= 3 && p.nameLen < c.cfg.MaxQName {
+		if n := p.nextProbe(now, c.cfg.MaxQName, c.z.fullName(p.nameLen)); n > 0 {
+			nameLen, probe, p.probing = n, true, true
+		}
 	}
-	budget := c.z.maxPayload(nameLen) - 4 - tagLen - 1
-	if !p.verified {
-		budget = minPlain // probe: don't strand data on a path that may be dead
+	room := c.z.maxPayload(nameLen) - 4 - tagLen - 1
+	budget := room
+	if !p.verified || probe {
+		budget = minPlain // don't strand data on a path that may be dead, or in a name that may not pass
 	}
 	holdClass := min(int(c.cfg.Hold/(100*time.Millisecond)), 15)
 	class := p.nextClass()
+	if probe {
+		holdClass, class = 0, 0 // answered at once, and small: only the name is on trial
+	}
 	hdr := byte(holdClass<<4 | class)
 
 	cs.mu.Lock()
 	pn, plain, data, pkt := cs.build([]byte{hdr}, budget, now, 0)
 	if probe {
 		// Pad to the length under test (inside the seal), or a short probe would "prove" it.
-		for len(plain) < 1+budget {
+		for len(plain) < 1+room {
 			plain = append(plain, frPadding)
 		}
 	}
@@ -1202,7 +1214,7 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 	if cs.unanswered.IsZero() {
 		cs.unanswered = now
 	}
-	c.sendLocked(p, &pendingQuery{p: p, sess: cs, pn: pn, probe: probe, scout: !p.verified, poll: !data, class: class}, payload, now, timeout)
+	c.sendLocked(p, &pendingQuery{p: p, sess: cs, pn: pn, probe: probe, probeLen: nameLen, scout: !p.verified, poll: !data && !probe, class: class}, payload, now, timeout)
 	// The tail of an upload (often a whole request) goes out twice, on another path if there is one.
 	if dup {
 		// A different resolver, so the copies don't share a failure; the same one if it's all we have.
@@ -1370,17 +1382,19 @@ func (c *Client) onAnswer(msg []byte) {
 		// may be a resolver's own retry, whose round trip the client can't measure.
 		p.onLate(q.sent, now.Sub(q.sent)-held)
 		if q.probe { // late, but names this long pass
-			p.nameLen, p.probeFails = max(p.nameLen, c.cfg.MaxQName), 0
+			p.probePassed(q.probeLen)
 		}
 		return
 	}
 	p.inflight--
 	if q.probe {
 		p.probing = false
-		p.nameLen = c.cfg.MaxQName
+		p.probePassed(q.probeLen)
 	}
 	p.onSuccess(now, now.Sub(q.sent)-held, p.maxWin)
-	p.sizeOutcome(q.class, false, now)
+	if !q.probe {
+		p.sizeOutcome(q.class, false, now)
+	}
 }
 
 func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
